@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A4図面ホワイトボード（線・L字補正強化版）</title>
+  <title>A4図面ホワイトボード（消しゴム判定強化版）</title>
   <style>
     * {
       box-sizing: border-box;
@@ -683,6 +683,8 @@
       let selectedStampId = "s1";
 
       let drawing = false;
+      let erasing = false;
+      let eraserUndoSaved = false;
       let pts = [];
       let dStart = null;
       let dCurr = null;
@@ -790,7 +792,6 @@
         }
       });
 
-      /* フォルダ追加・パスワード変更・削除モーダル処理 */
       function refreshFolderSelects(preferredId) {
         const targetPref = preferredId || currentFolderId;
         pwTargetSelect.innerHTML = "";
@@ -1182,7 +1183,6 @@
         };
       }
 
-      /* 線・L字・図形補正ヘルパー */
       function distPointToSegment(p, a, b) {
         const dx = b.x - a.x;
         const dy = b.y - a.y;
@@ -1192,6 +1192,81 @@
         const px = a.x + t * dx;
         const py = a.y + t * dy;
         return Math.hypot(p.x - px, p.y - py);
+      }
+
+      function isElementHitByEraser(pt, el) {
+        const hitRadius = 32;
+        if (!el) return false;
+
+        if (el.type === "line" || el.type === "dim") {
+          return distPointToSegment(pt, { x: el.x1, y: el.y1 }, { x: el.x2, y: el.y2 }) <= hitRadius;
+        }
+
+        if (el.type === "lshape") {
+          const d1 = distPointToSegment(pt, { x: el.x1, y: el.y1 }, { x: el.cx, y: el.cy });
+          const d2 = distPointToSegment(pt, { x: el.cx, y: el.cy }, { x: el.x2, y: el.y2 });
+          return Math.min(d1, d2) <= hitRadius;
+        }
+
+        if (el.type === "stroke" && Array.isArray(el.pts) && el.pts.length > 0) {
+          if (el.pts.length === 1) {
+            return Math.hypot(pt.x - el.pts[0].x, pt.y - el.pts[0].y) <= hitRadius;
+          }
+          for (let i = 1; i < el.pts.length; i++) {
+            if (distPointToSegment(pt, el.pts[i - 1], el.pts[i]) <= hitRadius) {
+              return true;
+            }
+          }
+          return false;
+        }
+
+        if (el.type === "rect") {
+          const x0 = el.x;
+          const y0 = el.y;
+          const x1 = el.x + el.w;
+          const y1 = el.y + el.h;
+          const top = distPointToSegment(pt, { x: x0, y: y0 }, { x: x1, y: y0 });
+          const right = distPointToSegment(pt, { x: x1, y: y0 }, { x: x1, y: y1 });
+          const bottom = distPointToSegment(pt, { x: x1, y: y1 }, { x: x0, y: y1 });
+          const left = distPointToSegment(pt, { x: x0, y: y1 }, { x: x0, y: y0 });
+          return Math.min(top, right, bottom, left) <= hitRadius;
+        }
+
+        if (el.type === "circle") {
+          const rx = Math.max(1, el.rx);
+          const ry = Math.max(1, el.ry);
+          const normDist = Math.hypot((pt.x - el.cx) / rx, (pt.y - el.cy) / ry);
+          const approxR = (rx + ry) / 2;
+          return Math.abs(normDist - 1) * approxR <= hitRadius;
+        }
+
+        if (el.type === "stamp") {
+          return Math.hypot(pt.x - el.x, pt.y - el.y) <= Math.max(40, hitRadius);
+        }
+
+        return false;
+      }
+
+      function eraseAtPoint(pt) {
+        const p = page();
+        const beforeCount = p.els.length;
+        const kept = p.els.filter(function (el) {
+          return !isElementHitByEraser(pt, el);
+        });
+        if (kept.length !== beforeCount) {
+          if (!eraserUndoSaved) {
+            p.undo.push(JSON.stringify(p.els));
+            p.redo = [];
+            eraserUndoSaved = true;
+          }
+          p.els = kept;
+          saveToStorage();
+          drawAll();
+          syncButtons();
+          statusEl.textContent = "要素を消去しました（残り " + kept.length + " 件）";
+          return true;
+        }
+        return false;
       }
 
       function resamplePoints(points, count) {
@@ -1259,7 +1334,6 @@
         const h = maxY - minY;
         const diag = Math.hypot(w, h);
 
-        // 1. 直線判定（端点が離れていて、始点〜終点直線からの最大ズレが小さい場合）
         let maxLineErr = 0;
         for (let i = 1; i < normPts.length - 1; i++) {
           const d = distPointToSegment(normPts[i], first, last);
@@ -1280,7 +1354,6 @@
           };
         }
 
-        // 2. L字判定（端点が閉じておらず、途中で1つの折れ点（角）を持つ場合）
         const isClosed = endDist < Math.max(42, diag * 0.24) && w > 28 && h > 28;
         if (!isClosed && endDist > 25) {
           let bestCornerIdx = -1;
@@ -1312,7 +1385,6 @@
             const legTol2 = Math.max(12, leg2Len * 0.11);
 
             if (leg1Len > 18 && leg2Len > 18 && err1 <= legTol1 && err2 <= legTol2) {
-              // 2辺の交点を角として算出し、水平/垂直に近い場合は角を直角スナップ
               let cx = cornerCandidate.x;
               let cy = cornerCandidate.y;
               const p1Snap = snapNearAxisAngle(first, cornerCandidate);
@@ -1347,7 +1419,6 @@
           }
         }
 
-        // 3. 閉じた図形（円・矩形）判定
         if (isClosed) {
           let area = 0;
           for (let i = 0; i < normPts.length; i++) {
@@ -1404,16 +1475,9 @@
           return;
         }
         if (tool === "eraser") {
-          saveUndo();
-          page().els = page().els.filter(function (el) {
-            const ex = el.x !== undefined ? el.x : (el.cx !== undefined ? el.cx : el.x1);
-            const ey = el.y !== undefined ? el.y : (el.cy !== undefined ? el.cy : el.y1);
-            if (ex === undefined || ey === undefined) return true;
-            return Math.hypot(pt.x - ex, pt.y - ey) > 45;
-          });
-          saveToStorage();
-          drawAll();
-          statusEl.textContent = "付近の要素を消去しました";
+          erasing = true;
+          eraserUndoSaved = false;
+          eraseAtPoint(pt);
           return;
         }
         drawing = true;
@@ -1426,8 +1490,12 @@
       });
 
       cv.addEventListener("pointermove", function (e) {
-        if (!drawing) return;
         const pt = toCanvasPt(e.clientX, e.clientY);
+        if (erasing && tool === "eraser") {
+          eraseAtPoint(pt);
+          return;
+        }
+        if (!drawing) return;
         if (tool === "dim") {
           dCurr = pt;
         } else {
@@ -1437,6 +1505,10 @@
       });
 
       window.addEventListener("pointerup", function () {
+        if (erasing) {
+          erasing = false;
+          eraserUndoSaved = false;
+        }
         if (!drawing) return;
         drawing = false;
         if (tool === "dim" && dStart && dCurr) {
